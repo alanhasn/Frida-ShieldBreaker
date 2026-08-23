@@ -95,10 +95,13 @@ function drainNativeRecords(maxRecords) {
 const jsRing = new Array(RING_CAPACITY);
 let jsSequence = 0;
 
-function jsFallbackCallout(context) {
+// Takes the instrumented instruction's address directly (captured by
+// makeTransform() at block-compile time), the same value the native path
+// receives via putCallout()'s user_data -- neither path reads it back out
+// of the Stalker-supplied CpuContext, for consistency between the two.
+function jsFallbackCallout(address) {
     const slot = jsSequence % RING_CAPACITY;
-    const pc = context.pc ?? context.rip ?? context.eip ?? ptr(0);
-    jsRing[slot] = { seq: jsSequence, address: pc };
+    jsRing[slot] = { seq: jsSequence, address };
     jsSequence++;
 }
 
@@ -214,12 +217,24 @@ function summarizeRecords(records) {
     return [...counts.values()].sort((a, b) => b.count - a.count).slice(0, 200);
 }
 
-function makeTransform(ranges, instructionFilter, callout) {
+/**
+ * Confirmed live on a real ARM64 device that putCallout() needs the
+ * instrumented instruction's address passed through explicitly (as
+ * user_data for the native path, or via closure capture for the JS
+ * fallback) -- calling it with only the callout and no accompanying
+ * data crashed inside Frida's own callout-dispatch code.
+ */
+function makeTransform(ranges, instructionFilter, useNative) {
     return function (iterator) {
         let instruction = iterator.next();
         do {
             if (addressInRanges(instruction.address, ranges) && instructionFilter(instruction)) {
-                iterator.putCallout(callout);
+                const address = instruction.address;
+                if (useNative) {
+                    iterator.putCallout(cModule.on_hit, address);
+                } else {
+                    iterator.putCallout(() => jsFallbackCallout(address));
+                }
             }
             iterator.keep();
         } while ((instruction = iterator.next()) !== null);
@@ -254,10 +269,8 @@ function startTrace(options = {}) {
     if (useNative) resetNativeBuffer();
     else resetJsBuffer();
 
-    const callout = useNative ? cModule.on_hit : jsFallbackCallout;
-
     try {
-        Stalker.follow(threadId, { transform: makeTransform(ranges, instructionFilter, callout) });
+        Stalker.follow(threadId, { transform: makeTransform(ranges, instructionFilter, useNative) });
     } catch (e) {
         return { started: false, reason: "stalker_follow_failed", error: String(e.message || e) };
     }

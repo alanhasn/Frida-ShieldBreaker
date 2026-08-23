@@ -14,12 +14,20 @@
 // formatting a report) happens in JS, but only at block-compile time or
 // on an explicit drain request -- both comparatively rare.
 //
-// Single-thread-per-session by design (see stalker_tracer.js): each
-// compiled instance of on_hit() is wired to at most one followed OS
-// thread at a time, so plain (non-atomic) increments are correct and
-// avoid depending on atomic builtins that aren't guaranteed to exist in
-// every CModule toolchain (CModule defaults to TinyCC, not full
-// GCC/Clang, unless the host explicitly configures a real toolchain).
+// The instrumented instruction's address is passed in as `user_data`
+// (see stalker_tracer.js's makeTransform(), which supplies
+// instruction.address to putCallout() explicitly) rather than read out
+// of `ctx` here. Confirmed live on a real ARM64 device: reading a
+// GumCpuContext field directly from CModule (ctx->pc) reliably crashed
+// with an access violation inside Frida's own callout-dispatch code --
+// most likely from putCallout() being called with only one argument
+// (the callout, no accompanying data) rather than a struct-layout
+// problem in the field access itself. Using user_data sidesteps the
+// question entirely: it's a plain pointer-sized value Stalker passes
+// through unmodified, not a struct this file has to assume the shape
+// of, and it's also more precise -- it's unambiguously the address of
+// the instruction being traced, not whatever the CPU context reports at
+// the moment the callout fires.
 export const NATIVE_TRACER_SOURCE = `
 #include <gum/gumdefs.h>
 
@@ -41,17 +49,7 @@ on_hit (GumCpuContext * ctx, gpointer user_data)
 {
   guint64 slot = sequence % RING_CAPACITY;
 
-#if defined (HAVE_ARM64) || defined (__aarch64__)
-  ring[slot].address = (GumAddress) ctx->pc;
-#elif defined (HAVE_ARM) || defined (__arm__)
-  ring[slot].address = (GumAddress) ctx->pc;
-#elif defined (HAVE_X86_64) || defined (__x86_64__)
-  ring[slot].address = (GumAddress) ctx->rip;
-#elif defined (HAVE_I386) || defined (__i386__)
-  ring[slot].address = (GumAddress) ctx->eip;
-#else
-  ring[slot].address = 0;
-#endif
+  ring[slot].address = (GumAddress) user_data;
   ring[slot].seq = sequence;
 
   sequence++;
